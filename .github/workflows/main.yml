@@ -1,0 +1,152 @@
+name: RDP via ngrok
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp-ngrok:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable RDP and firewall
+        shell: powershell
+        run: |
+          Write-Host "== Enabling RDP and firewall rules =="
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+
+          # (Optional) disable NLA to avoid NLA-related issues
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          # Enable the built-in Remote Desktop firewall rules
+          netsh advfirewall firewall set rule group="remote desktop" new enable=Yes
+
+          # Ensure the TermService is running
+          Restart-Service -Name TermService -Force
+
+      - name: Create local RDP user with random strong password
+        shell: powershell
+        run: |
+          Write-Host "== Creating RDP user =="
+          $username = "rdpuser"
+
+          # generate a strong password (16+ chars)
+          $chars = ((65..90) + (97..122) + (48..57) + (33..47) + (58..64) + (91..96) + (123..126)) | ForEach-Object {[char]$_}
+          $pw = -join ((1..20) | ForEach-Object { $chars | Get-Random -Count 1 })
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+
+          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+            Write-Host "User exists — updating password"
+            Set-LocalUser -Name $username -Password $secure
+          } else {
+            New-LocalUser -Name $username -Password $secure -AccountNeverExpires -PasswordNeverExpires
+          }
+
+          # Add to Remote Desktop Users; optionally also add to Administrators if you need elevated tasks
+          if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+          }
+
+          # Save creds to GitHub Actions environment for later steps
+          echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$pw" >> $env:GITHUB_ENV
+          Write-Host "Created user $username"
+
+      - name: Download ngrok
+        shell: powershell
+        run: |
+          Write-Host "== Download ngrok =="
+          $arch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "386" }
+          $zip = "$env:TEMP\ngrok.zip"
+          $exe = "$env:RUNNER_TEMP\ngrok.exe"
+
+          # Official ngrok download (stable v3 uses this URL format); this should work for GitHub runners
+          $url = "https://bin.equinox.io/c/4VmDzA7iaHb/ngrok-stable-windows-$arch.zip"
+
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          Remove-Item $zip -Force
+
+          if (-not (Test-Path $exe)) {
+            Write-Error "ngrok executable not found at $exe"
+            exit 1
+          }
+
+          echo "NGROK_EXE=$exe" >> $env:GITHUB_ENV
+          Write-Host "ngrok downloaded to $exe"
+
+      - name: Start ngrok TCP tunnel (background) and fetch public address
+        shell: powershell
+        env:
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+          NGROK_EXE: ${{ env.NGROK_EXE }}
+        run: |
+          Write-Host "== Starting ngrok TCP tunnel for RDP (port 3389) =="
+          if (-not $env:NGROK_AUTHTOKEN) {
+            Write-Error "NGROK_AUTHTOKEN secret is missing. Set it in repo secrets."
+            exit 1
+          }
+
+          $ngrok = $env:NGROK_EXE
+          if (-not (Test-Path $ngrok)) { Write-Error "ngrok not found at $ngrok"; exit 1 }
+
+          # Start ngrok in background. ngrok exposes local API on 127.0.0.1:4040
+          $args = "tcp 3389 --authtoken $env:NGROK_AUTHTOKEN --log=stdout"
+          Write-Host "Running: $ngrok $args"
+          $proc = Start-Process -FilePath $ngrok -ArgumentList $args -NoNewWindow -WindowStyle Hidden -PassThru
+
+          # wait for ngrok's local API to be ready and provide the tunnel
+          $public = $null
+          $tries = 0
+          while (-not $public -and $tries -lt 30) {
+            Start-Sleep -Seconds 2
+            try {
+              $tunnels = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -UseBasicParsing -ErrorAction Stop
+              if ($tunnels.tunnels) {
+                foreach ($t in $tunnels.tunnels) {
+                  if ($t.proto -eq "tcp" -or ($t.public_url -like "tcp*")) {
+                    $public = $t.public_url
+                    break
+                  }
+                }
+              }
+            } catch {
+              # ignore until API available
+            }
+            $tries++
+          }
+
+          if (-not $public) {
+            Write-Error "Could not obtain ngrok public address from local API."
+            # optional: stop ngrok
+            try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
+            exit 1
+          }
+
+          Write-Host "ngrok public address: $public"
+          echo "NGROK_PUBLIC=$public" >> $env:GITHUB_ENV
+
+      - name: Print connection details & keep alive
+        shell: powershell
+        run: |
+          Write-Host "`n===== RDP ACCESS INFO ====="
+          Write-Host "ngrok endpoint: $env:NGROK_PUBLIC"
+          Write-Host "Username: $env:RDP_USERNAME"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "==========================="
+          Write-Host ""
+          Write-Host "To connect using Windows RDP client:"
+          Write-Host " - If NGROK_PUBLIC looks like 'tcp://0.tcp.ngrok.io:XXXXX' use server = 0.tcp.ngrok.io and port = XXXXX"
+          Write-Host "Example: MSTSC -> Connect to 0.tcp.ngrok.io:XXXXX and log in with the credentials above."
+          Write-Host ""
+
+          # Keep workflow alive so you can connect (press cancel on Actions to stop)
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP tunnel active. Workflow will remain active until manually cancelled."
+            Start-Sleep -Seconds 300
+          }
